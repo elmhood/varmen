@@ -44,6 +44,12 @@ main{max-width:480px;margin:auto;padding:calc(env(safe-area-inset-top) + 12px) 1
 .foot{text-align:center;margin-top:22px;font-size:13px}
 .foot a{color:var(--dim);text-decoration:none}
 .stale .big,.stale .card .val{color:var(--dim)}
+.warn{border-radius:16px;padding:12px 14px;margin:0 0 12px;border:1px solid;font-size:15px}
+.warn b{display:block;margin-bottom:3px}
+.warn.bad{background:#2a1010;border-color:#7a2c2c;color:#ffd2cc}
+.warn.warn{background:#2a1f0c;border-color:#7a5a20;color:#ffe2b0}
+.wbtn{display:block;margin-top:10px;padding:8px 14px;border-radius:10px;border:1px solid currentColor;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.warn.info{background:#111a24;border-color:#2c4a6a;color:#cfe4ff}
 </style></head><body><main id="app">
 <div class="top"><span id="clock">--:--</span><span id="status">Hämtar…<i class="dot" id="dot"></i></span></div>
 
@@ -56,6 +62,7 @@ main{max-width:480px;margin:auto;padding:calc(env(safe-area-inset-top) + 12px) 1
   </div>
 </div>
 <div class="state" id="state"></div>
+<div id="warn"></div>
 
 <div class="cards">
   <div class="card">
@@ -72,6 +79,13 @@ main{max-width:480px;margin:auto;padding:calc(env(safe-area-inset-top) + 12px) 1
     <svg class="icon" viewBox="0 0 24 24"><path fill="#ff8a3c" d="M12 2c3 4.2 6 7.6 6 11.3A6 6 0 0 1 6 13.3C6 9.6 9 6.2 12 2z"/><path fill="#000" opacity=".25" d="M9 14a3 3 0 0 0 3 3v2a5 5 0 0 1-5-5z"/></svg>
     <div><div class="val" id="hw">--</div><div class="sub" id="hwtext">Varmvatten</div></div>
   </div>
+  <div class="card wrap" id="ecard" hidden>
+    <svg class="icon" id="eicon" viewBox="0 0 24 24"></svg>
+    <div><div class="val" id="enow">--</div><div class="sub" id="etext">El just nu</div></div>
+    <div class="mm" id="ephases" style="font-size:15px"></div>
+    <div class="pinfo" id="echarge" hidden></div>
+    <div class="pbtns" id="ebtns" hidden></div>
+  </div>
   <div class="card wrap" id="pcard" hidden>
     <svg class="icon" viewBox="0 0 24 24"><path fill="#ffdc00" d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>
     <div><div class="val" id="pnow">--</div><div class="sub" id="ptext">Elpris</div></div>
@@ -80,12 +94,18 @@ main{max-width:480px;margin:auto;padding:calc(env(safe-area-inset-top) + 12px) 1
     <div class="pinfo" id="pinfo">Peka eller dra över staplarna för att se priset. Dra över en period för att värma extra då.</div>
     <div class="pbtns" id="pbtns" hidden></div>
     <div class="boostlist" id="pboosts"></div>
+    <div class="pinfo" id="pmonth" hidden></div>
   </div>
 </div>
 
-<div class="foot" id="foot"><a href="/avancerat">Avancerat ›</a></div>
+<div class="foot" id="foot"><a href="/kalkyl">Elkalkyl ›</a> &nbsp; <a href="/avancerat">Avancerat ›</a></div>
 </main>
 <script>
+async function filterDone(b) {
+  b.disabled = true; b.textContent = 'Sparar…';
+  try { const r = await fetch('/filter', {method: 'POST'}); if (!r.ok) throw 0; b.closest('.warn').remove(); }
+  catch (e) { b.disabled = false; b.textContent = 'Försök igen'; }
+}
 const $ = id => document.getElementById(id);
 
 // Data source: served by the Pi → its /json. Served elsewhere (GitHub Pages,
@@ -164,6 +184,20 @@ function dayLabel(d) {
   return diff === 0 ? 'idag' : diff === 1 ? 'imorgon' : d.toLocaleDateString('sv-SE');
 }
 
+// This month's average price per kWh: spot (all quarters), ours (weighted by what we bought),
+// and what Tibber charged incl. moms, then with nät + energiskatt on top.
+function showMonth(m) {
+  const el = $('pmonth');
+  if (!m || m.spot == null) { el.hidden = true; return; }
+  const name = new Date(m.month + '-01').toLocaleDateString('sv-SE', {month: 'long'});
+  const kr = v => v.toFixed(2).replace('.', ',');
+  let h = `<b>Snittpris i ${name}</b> · spot ${kr(m.spot)} kr/kWh`;
+  if (m.ours != null) h += ` · ert snitt ${kr(m.ours)} (${Math.round(m.kwh)} kWh köpt)`;
+  if (m.total != null) h += `<br>Betalt ca ${kr(m.total)} kr/kWh med moms, nät och skatt (Tibber ${kr(m.paid)} + avgifter)`;
+  el.innerHTML = h;
+  el.hidden = false;
+}
+
 function showPrice(p) {
   if (!p || !p.enabled) { $('pcard').hidden = true; return; }
   $('pcard').hidden = false;
@@ -174,6 +208,60 @@ function showPrice(p) {
   const bl = (p.boosts || []).map(([a, b]) => `${dayLabel(new Date(a))} ${hm(new Date(a))}–${hm(new Date(b))}`);
   $('pboosts').innerHTML = bl.length ? '<b>Värm extra:</b> ' + bl.join(', ') : '';
   if (!SEL && !DRAG) showButtons();
+}
+
+// Electricity from the Easee Equalizer: buying (plug) or selling solar (sun),
+// amps per phase against the main fuse (orange when a phase is near it)
+const EL_BUY = '<path fill="#ffdc00" d="M9 2h2v5h2V2h2v5h1a1 1 0 0 1 1 1v4a5 5 0 0 1-4 4.9V22h-2v-5.1A5 5 0 0 1 7 12V8a1 1 0 0 1 1-1h1z"/>';
+const EL_SUN = '<circle cx="12" cy="12" r="4.5" fill="#ffdc00"/><g stroke="#ffdc00" stroke-width="2" stroke-linecap="round"><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></g>';
+const fmtW = w => w >= 1000 ? (w / 1000).toFixed(1).replace('.', ',') + ' kW' : Math.round(w) + ' W';
+function showEl(e, c) {
+  if (!e || e.importW == null) { $('ecard').hidden = true; return; }
+  showCharge(c);
+  $('ecard').hidden = false;
+  const selling = e.exportW > 0 && e.exportW >= e.importW;
+  $('eicon').innerHTML = selling ? EL_SUN : EL_BUY;
+  $('enow').textContent = fmtW(selling ? e.exportW : e.importW);
+  $('enow').style.color = selling ? '#3cc85a' : '';
+  $('etext').textContent = e.solar ? 'Säljer solel · värmer med den'
+    : selling ? 'Säljer solel' : 'Köper el just nu';
+  $('ephases').innerHTML = e.phases.map((p, i) => {
+    const hot = p.a != null && e.fuse && p.a >= 0.85 * e.fuse;
+    return `<span${hot ? ' style="color:var(--max)"' : ''}>L${i + 1} ${p.a == null ? '–' : p.a.toFixed(1).replace('.', ',') + ' A'}</span>`;
+  }).join('');
+}
+
+// The car(s): goal for the next departure (fully charged by a time / cheap only / sun only / off)
+// + status line + "Ladda fullt nu". Home only for the buttons.
+const GOALS = [['full', 'Fulladdad'], ['cheap', 'Billigt'], ['sun', 'Bara sol'], ['off', 'Av']];
+function showCharge(c) {
+  const show = c && (c.enabled || c.available);
+  $('echarge').hidden = !show;
+  $('ebtns').hidden = !show || AWAY;
+  if (!show) return;
+  const car = '';
+  $('echarge').textContent = c.enabled ? '🚗 ' + c.text + car + (c.carKw ? ` · ${String(c.carKw).replace('.', ',')} kW` : '')
+    : '🚗 Laddningen styrs av Tibber/bilen';
+  if (AWAY) return;
+  if (document.activeElement && document.activeElement.id === 'cready') return;   // don't redraw while typing
+  $('ebtns').innerHTML =
+    GOALS.map(([g, l]) => `<button class="${c.goal === g ? 'go' : 'no'}" data-goal="${g}">${l}</button>`).join('') +
+    ['Tesla', 'BMW'].map(n => `<button class="${c.car === n ? 'go' : 'no'}" data-car="${n}">${n}</button>`).join('') +
+    `<label style="display:flex;align-items:center;gap:6px;color:var(--dim);font-size:14px">klar kl <input id="cready" type="time" value="${c.ready || '07:00'}" style="font:inherit;background:#1b1d21;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:6px"></label>` +
+    (c.enabled ? (c.fullUntil ? '<button class="no" id="cstop">Tillbaka till planen</button>' : '<button class="no" id="cfull">Ladda fullt nu (4 h)</button>') : '');
+  const send = async params => {
+    $('echarge').textContent = 'Skickar…';
+    try {
+      const r = await fetch('/laddning', {method: 'POST', body: new URLSearchParams(params)});
+      const d = await r.json();
+      if (d.ok) showCharge(d.charge); else $('echarge').textContent = 'Gick inte: ' + d.error;
+    } catch (err) { $('echarge').textContent = 'Ingen kontakt med Pi:n'; }
+  };
+  $('ebtns').querySelectorAll('[data-goal]').forEach(b => b.onclick = () => send({action: 'plan', goal: b.dataset.goal, ready: $('cready').value}));
+  $('ebtns').querySelectorAll('[data-car]').forEach(b => b.onclick = () => send({action: 'plan', goal: c.goal, car: b.dataset.car, ready: $('cready').value}));
+  $('cready').onchange = () => send({action: 'plan', goal: c.goal === 'off' ? 'full' : c.goal, ready: $('cready').value});
+  if ($('cfull')) $('cfull').onclick = () => send({action: 'full', hours: 4});
+  if ($('cstop')) $('cstop').onclick = () => send({action: 'stop'});
 }
 
 function inBoost(t) {
@@ -311,7 +399,8 @@ async function load() {
   $('set').textContent = t(val(d, 47398));
   $('out').textContent = t(out);
   $('hw').textContent = t(val(d, 40013));
-  $('state').textContent = stateText(val(d, 43427), val(d, 43086));
+  $('state').textContent = stateText(val(d, 43427), val(d, 43086)) +
+    (d.stove ? ' · 🔥 Kaminen eldas' : '');
 
   const today = (d.daily && d.daily.today) || {};
   $('inlo').textContent = t(today.indoor && today.indoor.min);
@@ -320,6 +409,11 @@ async function load() {
   $('outhi').textContent = t(today.outdoor && today.outdoor.max);
 
   showPrice(d.price);
+  showMonth(d.month);
+  showEl(d.el, d.charge);
+  const esc = s => String(s).replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]);
+  $('warn').innerHTML = (d.warnings || []).map(w => `<div class="warn ${w.level}"><b>⚠️ ${esc(w.title)}</b>${esc(w.text)}` +
+    (w.action === 'filter' ? `<button class="wbtn" onclick="filterDone(this)">✓ Filtret är rengjort</button>` : '') + `</div>`).join('');
 
   if (d.weather) {
     const [icon, text] = weather(d.weather.code, d.weather.isDay);
